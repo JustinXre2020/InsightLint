@@ -12,7 +12,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.services.embedding import EmbeddingService
-from app.models.schemas import BugShootRequest
+from app.models.schemas import ResumeAnalysisRequest
 
 async def test_embedding_only():
     """仅测试 Embedding 服务（不依赖外部服务）"""

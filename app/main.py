@@ -6,11 +6,12 @@ import time
 import uvicorn
 from loguru import logger
 
-from app.controllers import bug_shoot, health, feedback
+from app.controllers import resume_matching, health
 from app.core.config import settings
 from app.core.exceptions import InsightLintException
 from app.services.vector_db import VectorDBService
 from app.services.embedding import EmbeddingService
+from app.services.feishu_api import FeishuAPIService
 
 
 @asynccontextmanager
@@ -38,24 +39,38 @@ async def lifespan(app: FastAPI):
         logger.info("✅ Vector database initialized successfully")
     except Exception as e:
         logger.warning(f"⚠️ Vector database not available: {e}")
-        logger.info("💡 App will run with limited functionality (no document search)")
+        logger.info("💡 App will run with limited functionality (no vector search)")
         app.state.vector_db = None
     
-    logger.info("🎉 InsightLint application started successfully")
+    # 初始化飞书API服务 (可选)
+    feishu_service = None
+    try:
+        feishu_service = FeishuAPIService()
+        await feishu_service.initialize()
+        app.state.feishu = feishu_service
+        logger.info("✅ Feishu API service initialized successfully")
+    except Exception as e:
+        logger.warning(f"⚠️ Feishu API service not available: {e}")
+        logger.info("💡 App will run without Feishu integration")
+        app.state.feishu = None
+    
+    logger.info("🎉 ResumeMatch application started successfully")
     
     yield
     
     # 关闭时清理资源
-    logger.info("Shutting down InsightLint application...")
+    logger.info("Shutting down ResumeMatch application...")
     if vector_db_service:
         await vector_db_service.close()
-    logger.info("InsightLint application shutdown complete")
+    if feishu_service:
+        await feishu_service.close()
+    logger.info("ResumeMatch application shutdown complete")
 
 
 # 创建 FastAPI 应用
 app = FastAPI(
     title=settings.APP_NAME,
-    description="AI-powered bug shooting agent with vector database integration",
+    description="AI-powered resume matching system with job position recommendations",
     version=settings.APP_VERSION,
     lifespan=lifespan,
     docs_url="/docs",
@@ -104,16 +119,21 @@ async def general_exception_handler(request: Request, exc: Exception):
 
 # 注册路由
 app.include_router(health.router, prefix="/api/v1", tags=["health"])
-app.include_router(bug_shoot.router, prefix="/api/v1", tags=["bug-shoot"])
-app.include_router(feedback.router, prefix="/api/v1", tags=["feedback"])
+app.include_router(resume_matching.router, prefix="/api/v1", tags=["resume-matching"])
 
 
 @app.get("/")
 async def root():
     return {
-        "message": "Welcome to InsightLint - AI Bug Shooting Agent",
+        "message": "Welcome to ResumeMatch - AI Resume & Job Matching System",
         "version": settings.APP_VERSION,
-        "docs": "/docs"
+        "docs": "/docs",
+        "features": [
+            "智能简历解析",
+            "岗位匹配推荐", 
+            "飞书API集成",
+            "向量语义搜索"
+        ]
     }
 
 

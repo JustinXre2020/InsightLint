@@ -1,4 +1,4 @@
-"""AI 模型服务模块"""
+"""AI 模型服务模块 - 负责调用各种AI模型进行文本分析"""
 
 import asyncio
 import json
@@ -8,11 +8,10 @@ from loguru import logger
 
 from app.core.config import settings
 from app.core.exceptions import AIModelException
-from app.models.schemas import BugAnalysis, FixSuggestion, SearchResult, BugType, SeverityLevel
 
 
 class AIModelService:
-    """AI 模型服务类 - 负责调用 Ark Model 进行 Bug 分析"""
+    """AI 模型服务类"""
     
     def __init__(self):
         self.ark_endpoint = settings.ARK_MODEL_ENDPOINT
@@ -22,108 +21,33 @@ class AIModelService:
         self.openai_model = settings.OPENAI_MODEL
         self.timeout = settings.REQUEST_TIMEOUT
     
-    async def analyze_bug(
-        self,
-        user_query: str,
-        code_snippet: Optional[str],
-        context_docs: List[SearchResult],
-        programming_language: Optional[str] = None
-    ) -> Dict[str, Any]:
-        """分析 Bug 并生成修复建议"""
+    async def generate_response(self, prompt: str) -> str:
+        """
+        生成AI响应
+        
+        Args:
+            prompt: 输入提示
+            
+        Returns:
+            AI模型的响应文本
+        """
         try:
-            # 构建提示词
-            prompt = self._build_analysis_prompt(
-                user_query, code_snippet, context_docs, programming_language
-            )
-            
-            # 调用 AI 模型
-            response = await self._call_ark_model(prompt)
-            
-            # 解析响应
-            return self._parse_ai_response(response)
-            
+            # 优先使用 Ark Model
+            if self.ark_api_key:
+                return await self._call_ark_model(prompt)
+            # 备用 OpenAI
+            elif self.openai_api_key:
+                return await self._call_openai_model(prompt)
+            else:
+                raise AIModelException("No API key configured for any AI model")
+                
         except Exception as e:
-            logger.error(f"Failed to analyze bug: {str(e)}")
-            raise AIModelException("Failed to analyze bug", str(e))
-    
-    def _build_analysis_prompt(
-        self,
-        user_query: str,
-        code_snippet: Optional[str],
-        context_docs: List[SearchResult],
-        programming_language: Optional[str]
-    ) -> str:
-        """构建分析提示词"""
-        
-        # 构建上下文信息
-        context_section = ""
-        if context_docs:
-            context_section = "## 相关技术文档\n"
-            for i, doc in enumerate(context_docs[:5], 1):  # 限制前5个最相关的文档
-                context_section += f"{i}. **{doc.source}** (相似度: {doc.score:.3f})\n"
-                context_section += f"   内容: {doc.content[:500]}...\n\n"
-        
-        # 构建代码片段部分
-        code_section = ""
-        if code_snippet:
-            lang = programming_language or "text"
-            code_section = f"## 问题代码\n```{lang}\n{code_snippet}\n```\n\n"
-        
-        # 主提示词模板
-        prompt = f"""你是一个专业的代码问题诊断专家，具有丰富的调试经验。请基于提供的信息进行全面的问题分析。
-
-## 用户问题描述
-{user_query}
-
-{code_section}
-
-{context_section}
-
-## 分析要求
-
-请按照以下 JSON 格式提供详细的分析结果：
-
-```json
-{{
-    "analysis": {{
-        "bug_type": "选择: api_misuse, parameter_error, logic_error, performance_issue, security_vulnerability, compatibility_issue, other",
-        "severity": "选择: low, medium, high, critical",
-        "root_cause": "问题的根本原因分析",
-        "affected_components": ["受影响的组件或模块列表"],
-        "confidence_score": 0.85  // 0-1之间的置信度
-    }},
-    "fix_suggestions": [
-        {{
-            "step_number": 1,
-            "description": "修复步骤的简要描述",
-            "code_example": "修复后的代码示例（如果适用）",
-            "explanation": "为什么这样修复的详细解释",
-            "references": ["相关文档或资源链接"]
-        }}
-        // 可以有多个修复步骤
-    ]
-}}
-```
-
-## 重要约束
-
-1. **必须基于上下文**: 所有建议必须有技术文档支持，不能编造信息
-2. **代码正确性**: 提供的代码示例必须语法正确且可执行
-3. **完整性**: 修复建议应该是完整的解决方案，包含所有必要步骤
-4. **安全性**: 确保修复方案不会引入新的安全问题
-5. **最佳实践**: 遵循所涉及技术的最佳实践
-
-如果上下文信息不足以提供准确的诊断，请在 root_cause 中说明需要更多信息。
-"""
-        
-        return prompt
+            logger.error(f"AI model generation failed: {str(e)}")
+            # 返回降级响应
+            return self._get_fallback_response()
     
     async def _call_ark_model(self, prompt: str) -> str:
-        """调用 Ark 模型"""
-        if not self.ark_api_key:
-            logger.warning("Ark API key not configured, using fallback")
-            return await self._call_openai_fallback(prompt)
-        
+        """调用 Ark Model API"""
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 headers = {
@@ -134,39 +58,40 @@ class AIModelService:
                 payload = {
                     "model": self.ark_model,
                     "messages": [
-                        {
-                            "role": "system",
-                            "content": "你是一个专业的代码问题诊断专家，能够准确分析和解决各种编程问题。"
-                        },
-                        {
-                            "role": "user",
-                            "content": prompt
-                        }
+                        {"role": "user", "content": prompt}
                     ],
-                    "temperature": 0.1,  # 较低的温度以获得更一致的结果
-                    "max_tokens": 2000
+                    "temperature": 0.7,
+                    "max_tokens": 4000
                 }
                 
                 response = await client.post(
                     f"{self.ark_endpoint}/chat/completions",
-                    headers=headers,
-                    json=payload
+                    json=payload,
+                    headers=headers
                 )
+                
                 response.raise_for_status()
-                
                 result = response.json()
-                return result["choices"][0]["message"]["content"]
                 
-        except Exception as e:
-            logger.error(f"Ark model call failed: {str(e)}")
-            # 降级到 OpenAI
-            return await self._call_openai_fallback(prompt)
-    
-    async def _call_openai_fallback(self, prompt: str) -> str:
-        """OpenAI 降级调用"""
-        if not self.openai_api_key:
-            raise AIModelException("No available AI model configured")
+                return result["choices"][0]["message"]["content"].strip()
+                
+        except httpx.HTTPStatusError as e:
+            logger.error(f"Ark Model API error: {e.response.status_code} - {e.response.text}")
+            if self.openai_api_key:
+                logger.info("Falling back to OpenAI API")
+                return await self._call_openai_model(prompt)
+            else:
+                raise AIModelException(f"Ark Model API failed: {e}")
         
+        except Exception as e:
+            logger.error(f"Ark Model request failed: {str(e)}")
+            if self.openai_api_key:
+                return await self._call_openai_model(prompt)
+            else:
+                raise AIModelException(f"Ark Model failed: {str(e)}")
+    
+    async def _call_openai_model(self, prompt: str) -> str:
+        """调用 OpenAI API"""
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 headers = {
@@ -177,100 +102,213 @@ class AIModelService:
                 payload = {
                     "model": self.openai_model,
                     "messages": [
-                        {
-                            "role": "system",
-                            "content": "You are a professional code debugging expert who can accurately analyze and solve various programming problems."
-                        },
-                        {
-                            "role": "user",
-                            "content": prompt
-                        }
+                        {"role": "user", "content": prompt}
                     ],
-                    "temperature": 0.1,
-                    "max_tokens": 2000
+                    "temperature": 0.7,
+                    "max_tokens": 4000
                 }
                 
                 response = await client.post(
                     "https://api.openai.com/v1/chat/completions",
-                    headers=headers,
-                    json=payload
+                    json=payload,
+                    headers=headers
                 )
-                response.raise_for_status()
                 
+                response.raise_for_status()
                 result = response.json()
-                return result["choices"][0]["message"]["content"]
+                
+                return result["choices"][0]["message"]["content"].strip()
+                
+        except httpx.HTTPStatusError as e:
+            logger.error(f"OpenAI API error: {e.response.status_code} - {e.response.text}")
+            raise AIModelException(f"OpenAI API failed: {e}")
+        
+        except Exception as e:
+            logger.error(f"OpenAI request failed: {str(e)}")
+            raise AIModelException(f"OpenAI failed: {str(e)}")
+    
+    def _get_fallback_response(self) -> str:
+        """获取降级响应"""
+        return "AI服务暂时不可用，请稍后重试或检查API配置。"
+    
+    async def analyze_resume_content(
+        self, 
+        resume_text: str,
+        analysis_type: str = "full"
+    ) -> Dict[str, Any]:
+        """
+        分析简历内容
+        
+        Args:
+            resume_text: 简历文本
+            analysis_type: 分析类型 (full, skills, experience)
+            
+        Returns:
+            分析结果字典
+        """
+        try:
+            if analysis_type == "full":
+                prompt = self._build_resume_analysis_prompt(resume_text)
+            elif analysis_type == "skills":
+                prompt = self._build_skills_analysis_prompt(resume_text)
+            elif analysis_type == "experience":
+                prompt = self._build_experience_analysis_prompt(resume_text)
+            else:
+                prompt = self._build_resume_analysis_prompt(resume_text)
+            
+            response = await self.generate_response(prompt)
+            
+            # 尝试解析JSON响应
+            try:
+                return json.loads(response)
+            except json.JSONDecodeError:
+                logger.warning("AI response is not valid JSON, returning as text")
+                return {"analysis": response, "type": analysis_type}
                 
         except Exception as e:
-            logger.error(f"OpenAI fallback call failed: {str(e)}")
-            raise AIModelException("All AI model calls failed", str(e))
+            logger.error(f"Resume analysis failed: {str(e)}")
+            return {"error": str(e), "type": analysis_type}
     
-    def _parse_ai_response(self, response: str) -> Dict[str, Any]:
-        """解析 AI 模型响应"""
+    def _build_resume_analysis_prompt(self, resume_text: str) -> str:
+        """构建简历分析提示"""
+        return f"""
+请分析以下简历内容，并以JSON格式返回结构化信息：
+
+简历内容：
+{resume_text}
+
+请提取以下信息并返回JSON格式：
+{{
+  "personal_info": {{"name": "", "phone": "", "email": "", "address": ""}},
+  "education": [
+    {{"degree": "", "major": "", "school": "", "graduation_year": null, "gpa": null}}
+  ],
+  "work_experience": [
+    {{"company": "", "position": "", "start_date": "", "end_date": "", "description": "", "achievements": []}}
+  ],
+  "skills": [
+    {{"name": "", "category": "", "level": 3, "years_of_experience": null}}
+  ],
+  "projects": [
+    {{"name": "", "description": "", "role": "", "technologies": [], "achievements": []}}
+  ],
+  "certifications": [],
+  "languages": [],
+  "summary": ""
+}}
+
+请确保：
+1. 技能category使用: programming, framework, database, tools, soft_skills, domain
+2. level为1-5的整数
+3. 所有字段都要填充，没有信息的用空值
+4. 返回有效的JSON格式
+"""
+    
+    def _build_skills_analysis_prompt(self, resume_text: str) -> str:
+        """构建技能分析提示"""
+        return f"""
+请分析以下简历中的技能信息：
+
+{resume_text}
+
+请提取所有技能并分类，返回JSON格式：
+{{
+  "skills": [
+    {{"name": "技能名", "category": "分类", "level": 熟练度, "evidence": "证据"}}
+  ]
+}}
+
+分类包括：programming, framework, database, tools, soft_skills, domain
+熟练度：1-5（1=了解，5=精通）
+"""
+    
+    def _build_experience_analysis_prompt(self, resume_text: str) -> str:
+        """构建经验分析提示"""
+        return f"""
+请分析以下简历的工作经验：
+
+{resume_text}
+
+请评估经验级别并返回JSON：
+{{
+  "experience_level": "intern|junior|mid_level|senior|lead|expert",
+  "total_years": 总年数,
+  "key_experiences": ["关键经验1", "关键经验2"],
+  "career_highlights": ["亮点1", "亮点2"]
+}}
+"""
+    
+    async def generate_job_match_analysis(
+        self,
+        resume_summary: str,
+        job_description: str
+    ) -> Dict[str, Any]:
+        """
+        生成岗位匹配分析
+        
+        Args:
+            resume_summary: 简历摘要
+            job_description: 岗位描述
+            
+        Returns:
+            匹配分析结果
+        """
+        prompt = f"""
+请分析简历与岗位的匹配度：
+
+简历摘要：
+{resume_summary}
+
+岗位描述：
+{job_description}
+
+请返回JSON格式的匹配分析：
+{{
+  "match_score": 0.85,
+  "strengths": ["优势1", "优势2"],
+  "weaknesses": ["不足1", "不足2"], 
+  "recommendations": ["建议1", "建议2"],
+  "key_matches": ["匹配点1", "匹配点2"],
+  "missing_skills": ["缺失技能1", "缺失技能2"]
+}}
+
+匹配分数范围0-1，越高越匹配。
+"""
+        
         try:
-            # 尝试提取 JSON 部分
-            json_start = response.find("{")
-            json_end = response.rfind("}") + 1
-            
-            if json_start >= 0 and json_end > json_start:
-                json_str = response[json_start:json_end]
-                parsed = json.loads(json_str)
-                
-                # 验证必要字段
-                if "analysis" in parsed and "fix_suggestions" in parsed:
-                    return parsed
-            
-            # 如果无法解析 JSON，创建一个基本响应
-            logger.warning("Failed to parse JSON response, creating fallback")
-            return self._create_fallback_response(response)
-            
-        except json.JSONDecodeError as e:
-            logger.error(f"JSON parse error: {str(e)}")
-            return self._create_fallback_response(response)
-    
-    def _create_fallback_response(self, raw_response: str) -> Dict[str, Any]:
-        """创建降级响应"""
-        return {
-            "analysis": {
-                "bug_type": "other",
-                "severity": "medium",
-                "root_cause": "AI 模型响应解析失败，请查看原始响应进行手动分析。",
-                "affected_components": ["未知"],
-                "confidence_score": 0.3
-            },
-            "fix_suggestions": [
-                {
-                    "step_number": 1,
-                    "description": "手动分析原始响应",
-                    "code_example": None,
-                    "explanation": f"AI 模型原始响应：\n{raw_response}",
-                    "references": []
-                }
-            ]
-        }
+            response = await self.generate_response(prompt)
+            return json.loads(response)
+        except Exception as e:
+            logger.error(f"Job match analysis failed: {str(e)}")
+            return {
+                "match_score": 0.5,
+                "strengths": [],
+                "weaknesses": [], 
+                "recommendations": ["请人工审核匹配度"],
+                "key_matches": [],
+                "missing_skills": []
+            }
     
     async def health_check(self) -> bool:
         """健康检查"""
         try:
-            test_prompt = "测试连接"
+            # 测试简单的API调用
+            test_prompt = "Hello, please respond with 'OK'."
+            response = await self.generate_response(test_prompt)
             
-            # 先尝试 Ark 模型
-            if self.ark_api_key:
-                try:
-                    await self._call_ark_model(test_prompt)
-                    return True
-                except:
-                    pass
-            
-            # 降级到 OpenAI
-            if self.openai_api_key:
-                try:
-                    await self._call_openai_fallback(test_prompt)
-                    return True
-                except:
-                    pass
-            
-            return False
+            # 检查响应是否正常
+            return len(response.strip()) > 0 and "OK" in response.upper()
             
         except Exception as e:
             logger.error(f"AI model health check failed: {str(e)}")
             return False
+    
+    def get_model_info(self) -> Dict[str, Any]:
+        """获取模型信息"""
+        return {
+            "ark_model_available": bool(self.ark_api_key),
+            "ark_model_name": self.ark_model if self.ark_api_key else None,
+            "openai_available": bool(self.openai_api_key),
+            "openai_model_name": self.openai_model if self.openai_api_key else None,
+            "timeout": self.timeout
+        }
